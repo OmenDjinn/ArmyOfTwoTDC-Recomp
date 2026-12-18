@@ -74,6 +74,13 @@ On top of the plain recompilation:
   speed (`src/main_hooks/frame_rate_hook.cpp`). Tested at 60 from the start of the game through
   the Cause and Effect mission; the default `0` keeps the original 30 FPS. Keep
   `readback_resolve = "fast"` (the default) - `"full"` costs too much at 60 FPS.
+- **Frame rate above 60 (local change)** - `ao2dc_fps_target = 120` (or 144, 240) in
+  `settings/hardware.toml`: in levels the simulation keeps stepping at `ao2dc_frame_rate` while
+  frames are drawn up to the target in between, using Frostbite's own variable-frame-rate mode
+  (pacer mode 4, `VisualFrameInterpolation`) and the game's sub-step camera sampler for the camera,
+  as the first Army of Two PC port does (`src/main_hooks/frame_rate_hook.cpp`,
+  `src/main_hooks/camera_interp_hook.cpp`). Game speed stays real-time at any frame rate. Base game
+  only.
 - **FPS counter** - "Show FPS counter" in the `F4` window (Display tab).
 - **Kernel fixes** - stale dispatch objects in reused memory (crash on `KeSetEvent`), instant
   storage-device selection.

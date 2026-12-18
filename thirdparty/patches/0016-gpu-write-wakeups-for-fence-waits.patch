@@ -1,0 +1,337 @@
+diff --git a/include/rex/system/gpu_progress.h b/include/rex/system/gpu_progress.h
+new file mode 100644
+index 00000000..cef7c53f
+--- /dev/null
++++ b/include/rex/system/gpu_progress.h
+@@ -0,0 +1,58 @@
++/**
++ * Local change (AO2DC): wake guest threads that wait for GPU writes.
++ *
++ * A guest's D3D waits for GPU fences by polling memory that the GPU writes (a fence value, the ring
++ * buffer read pointer write-back). On the console that spins a hardware thread; under emulation it
++ * keeps a whole host core busy for as long as the emulated GPU is behind. The command processor
++ * reports every guest memory write it makes (NotifyGpuWrite), so a hook in a guest wait loop can
++ * sleep until the GPU writes the word it polls:
++ *
++ *   uint32_t token = BeginGpuWriteWatch(physical_address);   // first: register the watch
++ *   uint32_t epoch = GpuProgressEpoch();                     // then: read the event count
++ *   if (!FenceReached()) WaitGpuProgress(epoch, timeout_us); // then: check, and sleep
++ *   EndGpuWriteWatch(token);
++ *
++ * Every GPU write advances the event count (a locked add, so the written value is visible before
++ * the count moves); only a write that overlaps a watched word wakes the sleepers. A write that lands
++ * between the check and the sleep moves the count, so the sleep returns at once.
++ */
++
++#pragma once
++
++#include <cstdint>
++
++namespace rex::system {
++
++enum class GpuProgressSource : uint32_t {
++  kReadPointer,  // ring buffer read pointer write-back
++  kEventWrite,   // EVENT_WRITE_SHD / _EXT / _ZPD memory writes
++  kMemWrite,     // MEM_WRITE
++  kCondWrite,    // COND_WRITE to memory
++  kRegToMem,     // REG_TO_MEM
++  kScratch,      // scratch register write-back
++  kCount,
++};
++
++// The command processor wrote guest physical memory [physical_address, physical_address + length).
++void NotifyGpuWrite(GpuProgressSource source, uint32_t physical_address, uint32_t length);
++
++// Watches the 4 bytes at a guest physical address; returns a token for EndGpuWriteWatch (0 if all
++// watch slots are taken: WaitGpuProgress then only ends by its timeout).
++uint32_t BeginGpuWriteWatch(uint32_t physical_address);
++void EndGpuWriteWatch(uint32_t token);
++
++uint32_t GpuProgressEpoch();
++// Sleeps until the event count differs from `epoch` (a watched write woke it, or any GPU write
++// happened before going to sleep), or `timeout_us` passed. True if the count changed.
++bool WaitGpuProgress(uint32_t epoch, uint32_t timeout_us);
++
++struct GpuProgressStats {
++  uint64_t notifies[uint32_t(GpuProgressSource::kCount)];
++  uint64_t wakes;     // notifications that hit a watched word
++  uint64_t waits;     // WaitGpuProgress calls that went to sleep
++  uint64_t timeouts;  // ... and ended by the timeout
++};
++// Counts since the previous call (diagnostics).
++GpuProgressStats TakeGpuProgressStats();
++
++}  // namespace rex::system
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index b8f4d09a..fd705a76 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -32,6 +32,7 @@
+ #include <rex/memory.h>
+ #include <rex/memory/ring_buffer.h>
+ #include <rex/stream.h>
++#include <rex/system/gpu_progress.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/user_module.h>
+ 
+@@ -246,6 +247,8 @@ void CommandProcessor::WorkerThreadMain() {
+     if (read_ptr_writeback_ptr_) {
+       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
+                                        read_ptr_index_);
++      // AO2DC: wake guest threads waiting for this write (rex/system/gpu_progress.h).
++      system::NotifyGpuWrite(system::GpuProgressSource::kReadPointer, read_ptr_writeback_ptr_, 4);
+     }
+ 
+     // FIXME: We're supposed to process the WAIT_UNTIL register at this point,
+@@ -368,6 +371,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
+       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
+       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
++      system::NotifyGpuWrite(system::GpuProgressSource::kScratch, mem_addr, 4);  // AO2DC
+     }
+   } else {
+     switch (index) {
+@@ -624,6 +628,8 @@ void CommandProcessor::WriteBackPrimaryReadPointer() {
+   if (read_ptr_writeback_ptr_ && primary_reader_) {
+     memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
+                                      uint32_t(primary_reader_->read_offset() / sizeof(uint32_t)));
++    system::NotifyGpuWrite(system::GpuProgressSource::kReadPointer, read_ptr_writeback_ptr_,
++                           4);  // AO2DC
+   }
+ }
+ 
+@@ -1141,6 +1147,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
+   mem_addr &= ~0x3;
+   reg_val = GpuSwap(reg_val, endianness);
+   memory::store(memory_->TranslatePhysical(mem_addr), reg_val);
++  system::NotifyGpuWrite(system::GpuProgressSource::kRegToMem, mem_addr, 4);  // AO2DC
+ 
+   return true;
+ }
+@@ -1149,6 +1156,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
+                                                     uint32_t count) {
+   FlushGuestMemoryWrites();  // AO2DC: the guest may treat this write as a fence.
+   uint32_t write_addr = reader->ReadAndSwap<uint32_t>();
++  const uint32_t first_write_addr = write_addr & ~uint32_t(0x3);  // AO2DC
+   for (uint32_t i = 0; i < count - 1; i++) {
+     uint32_t write_data = reader->ReadAndSwap<uint32_t>();
+ 
+@@ -1158,6 +1166,8 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
+     memory::store(memory_->TranslatePhysical(addr), write_data);
+     write_addr += 4;
+   }
++  system::NotifyGpuWrite(system::GpuProgressSource::kMemWrite, first_write_addr,
++                         (count - 1) * 4);  // AO2DC
+ 
+   return true;
+ }
+@@ -1217,6 +1227,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
+       write_reg_addr &= ~0x3;
+       write_data = GpuSwap(write_data, endianness);
+       memory::store(memory_->TranslatePhysical(write_reg_addr), write_data);
++      system::NotifyGpuWrite(system::GpuProgressSource::kCondWrite, write_reg_addr, 4);  // AO2DC
+     } else {
+       // Register.
+       WriteRegister(write_reg_addr, write_data);
+@@ -1263,6 +1274,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
+   address &= ~0x3;
+   data_value = GpuSwap(data_value, endianness);
+   memory::store(memory_->TranslatePhysical(address), data_value);
++  system::NotifyGpuWrite(system::GpuProgressSource::kEventWrite, address, 4);  // AO2DC
+   return true;
+ }
+ 
+@@ -1291,6 +1303,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
+   assert_true(endianness == xenos::Endian::k8in16);
+   memory::copy_and_swap_16_unaligned(memory_->TranslatePhysical(address), extents,
+                                      rex::countof(extents));
++  system::NotifyGpuWrite(system::GpuProgressSource::kEventWrite, address,
++                         uint32_t(sizeof(extents)));  // AO2DC
+   return true;
+ }
+ 
+@@ -1325,6 +1339,9 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
+       pSampleCounts->ZPass_A = fake_sample_count;
+       pSampleCounts->Total_A = fake_sample_count;
+     }
++    system::NotifyGpuWrite(system::GpuProgressSource::kEventWrite,
++                           register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR],
++                           uint32_t(sizeof(xe_gpu_depth_sample_counts)));  // AO2DC
+   }
+ 
+   return true;
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index fc46d869..c2399e24 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -19,6 +19,7 @@ set(REXSYSTEM_SOURCES
+     xsocket.cpp
+     xsymboliclink.cpp
+     xobject.cpp
++    gpu_progress.cpp
+     xmodule.cpp
+     guest_path.cpp
+ 
+diff --git a/src/system/gpu_progress.cpp b/src/system/gpu_progress.cpp
+new file mode 100644
+index 00000000..e8cf39e2
+--- /dev/null
++++ b/src/system/gpu_progress.cpp
+@@ -0,0 +1,157 @@
++/**
++ * Local change (AO2DC): wake guest threads that wait for GPU writes (see rex/system/gpu_progress.h).
++ */
++
++#include <rex/system/gpu_progress.h>
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <windows.h>
++#endif
++
++namespace rex::system {
++
++namespace {
++
++constexpr uint32_t kWatchSlots = 8;
++constexpr uint32_t kWatchUsed = 0x80000000u;  // guest physical addresses are below 0x20000000
++
++std::atomic<uint32_t> g_epoch{0};
++std::atomic<uint32_t> g_watch_count{0};
++std::atomic<uint32_t> g_watch[kWatchSlots];  // kWatchUsed | physical address, or 0
++std::atomic<uint64_t> g_notifies[uint32_t(GpuProgressSource::kCount)];
++std::atomic<uint64_t> g_wakes{0};
++std::atomic<uint64_t> g_waits{0};
++std::atomic<uint64_t> g_timeouts{0};
++
++#if defined(_WIN32)
++// ntdll's address waits (WaitOnAddress without its millisecond timeout granularity). Under Wine
++// they are in-process futexes: no server round trip.
++using RtlWaitOnAddressFn = LONG(WINAPI*)(const void*, const void*, SIZE_T, const LARGE_INTEGER*);
++using RtlWakeAddressAllFn = void(WINAPI*)(const void*);
++struct AddressWaitApi {
++  RtlWaitOnAddressFn wait = nullptr;
++  RtlWakeAddressAllFn wake_all = nullptr;
++  AddressWaitApi() {
++    if (HMODULE ntdll = GetModuleHandleA("ntdll.dll")) {
++      wait = reinterpret_cast<RtlWaitOnAddressFn>(GetProcAddress(ntdll, "RtlWaitOnAddress"));
++      wake_all = reinterpret_cast<RtlWakeAddressAllFn>(GetProcAddress(ntdll, "RtlWakeAddressAll"));
++    }
++  }
++};
++const AddressWaitApi& Api() {
++  static const AddressWaitApi api;
++  return api;
++}
++#else
++std::mutex g_mutex;
++std::condition_variable g_condition;
++#endif
++
++void WakeAll() {
++#if defined(_WIN32)
++  if (Api().wake_all) {
++    Api().wake_all(&g_epoch);
++  }
++#else
++  { std::lock_guard<std::mutex> lock(g_mutex); }
++  g_condition.notify_all();
++#endif
++}
++
++}  // namespace
++
++void NotifyGpuWrite(GpuProgressSource source, uint32_t physical_address, uint32_t length) {
++  physical_address &= 0x1FFFFFFF;  // as TranslatePhysical does
++  g_notifies[uint32_t(source)].fetch_add(1, std::memory_order_relaxed);
++  // A locked add: the caller's store is visible to other cores before the watches are read below,
++  // and a waiter that registered too late for this scan sees the new count and does not sleep.
++  g_epoch.fetch_add(1, std::memory_order_seq_cst);
++  if (!g_watch_count.load(std::memory_order_seq_cst)) {
++    return;
++  }
++  for (auto& slot : g_watch) {
++    const uint32_t watch = slot.load(std::memory_order_seq_cst);
++    if (watch) {
++      const uint32_t address = watch & ~kWatchUsed;
++      if (uint64_t(address) < uint64_t(physical_address) + length &&
++          uint64_t(physical_address) < uint64_t(address) + 4) {
++        g_wakes.fetch_add(1, std::memory_order_relaxed);
++        WakeAll();
++        return;
++      }
++    }
++  }
++}
++
++uint32_t BeginGpuWriteWatch(uint32_t physical_address) {
++  physical_address &= 0x1FFFFFFF;
++  g_watch_count.fetch_add(1, std::memory_order_seq_cst);
++  for (uint32_t i = 0; i < kWatchSlots; ++i) {
++    uint32_t expected = 0;
++    if (g_watch[i].compare_exchange_strong(expected, kWatchUsed | physical_address,
++                                           std::memory_order_seq_cst)) {
++      return i + 1;
++    }
++  }
++  return 0;
++}
++
++void EndGpuWriteWatch(uint32_t token) {
++  if (token && token <= kWatchSlots) {
++    g_watch[token - 1].store(0, std::memory_order_seq_cst);
++  }
++  g_watch_count.fetch_sub(1, std::memory_order_seq_cst);
++}
++
++uint32_t GpuProgressEpoch() {
++  return g_epoch.load(std::memory_order_seq_cst);
++}
++
++bool WaitGpuProgress(uint32_t epoch, uint32_t timeout_us) {
++  if (g_epoch.load(std::memory_order_seq_cst) != epoch) {
++    return true;
++  }
++  g_waits.fetch_add(1, std::memory_order_relaxed);
++#if defined(_WIN32)
++  if (Api().wait) {
++    LARGE_INTEGER timeout;
++    timeout.QuadPart = -int64_t(timeout_us) * 10;  // relative, 100 ns units
++    // Returns at once if the count already moved (checked atomically with going to sleep), on a
++    // wake, on the timeout, or spuriously; the caller re-checks its own condition.
++    Api().wait(&g_epoch, &epoch, sizeof(epoch), &timeout);
++  } else {
++    Sleep(0);
++  }
++#else
++  {
++    std::unique_lock<std::mutex> lock(g_mutex);
++    g_condition.wait_for(lock, std::chrono::microseconds(timeout_us),
++                         [&] { return g_epoch.load(std::memory_order_seq_cst) != epoch; });
++  }
++#endif
++  const bool changed = g_epoch.load(std::memory_order_seq_cst) != epoch;
++  if (!changed) {
++    g_timeouts.fetch_add(1, std::memory_order_relaxed);
++  }
++  return changed;
++}
++
++GpuProgressStats TakeGpuProgressStats() {
++  GpuProgressStats stats{};
++  for (uint32_t i = 0; i < uint32_t(GpuProgressSource::kCount); ++i) {
++    stats.notifies[i] = g_notifies[i].exchange(0, std::memory_order_relaxed);
++  }
++  stats.wakes = g_wakes.exchange(0, std::memory_order_relaxed);
++  stats.waits = g_waits.exchange(0, std::memory_order_relaxed);
++  stats.timeouts = g_timeouts.exchange(0, std::memory_order_relaxed);
++  return stats;
++}
++
++}  // namespace rex::system

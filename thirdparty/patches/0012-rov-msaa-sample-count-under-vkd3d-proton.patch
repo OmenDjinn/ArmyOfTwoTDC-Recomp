@@ -1,0 +1,67 @@
+diff --git a/src/graphics/d3d12/pipeline_cache.cpp b/src/graphics/d3d12/pipeline_cache.cpp
+index 64433c95..52427776 100644
+--- a/src/graphics/d3d12/pipeline_cache.cpp
++++ b/src/graphics/d3d12/pipeline_cache.cpp
+@@ -67,6 +67,38 @@ REXCVAR_DEFINE_INT32(d3d12_pipeline_creation_threads, -1, "GPU/D3D12",
+ REXCVAR_DEFINE_BOOL(d3d12_tessellation_wireframe, false, "GPU/D3D12",
+                     "Render tessellation as wireframe");
+ 
++REXCVAR_DEFINE_STRING(d3d12_rov_msaa_sample_desc, "auto", "GPU/D3D12",
++                      "ROV MSAA draws: request the samples with SampleDesc.Count instead of "
++                      "ForcedSampleCount. vkd3d-proton (Proton/Wine) ignores ForcedSampleCount, "
++                      "so 4x MSAA draws wrote only sample 0. auto = on under Wine, true, false")
++    .allowed({"auto", "true", "false"})
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
++namespace {
++// Local change (AO2DC): whether ROV pipelines with MSAA use SampleDesc.Count (see the cvar).
++bool RovMsaaViaSampleDesc() {
++  static const bool value = [] {
++    const std::string& mode = REXCVAR_GET(d3d12_rov_msaa_sample_desc);
++    if (mode == "true") {
++      return true;
++    }
++    if (mode == "false") {
++      return false;
++    }
++    bool wine = false;
++#if REX_PLATFORM_WIN32
++    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
++      wine = GetProcAddress(ntdll, "wine_get_version") != nullptr;
++    }
++#endif
++    REXGPU_INFO("ROV MSAA sample count via {} ({})", wine ? "SampleDesc.Count" : "ForcedSampleCount",
++                wine ? "Wine detected" : "native Direct3D 12");
++    return wine;
++  }();
++  return value;
++}
++}  // namespace
++
+ namespace rex::graphics::d3d12 {
+ 
+ // Generated with `xb buildshaders`.
+@@ -2923,15 +2955,20 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
+     if (msaa_sample_count != 1 && msaa_sample_count != 4) {
+       return nullptr;
+     }
+-    state_desc.RasterizerState.ForcedSampleCount = uint32_t(1)
+-                                                   << uint32_t(description.host_msaa_samples);
++    // Local change (AO2DC): vkd3d-proton ignores ForcedSampleCount, so there the samples are
++    // requested through SampleDesc.Count (no render targets are bound with ROV, so nothing has to
++    // match it) - otherwise only sample 0 of 4x MSAA surfaces is written.
++    // (At 1x the forced count is 1, which vkd3d-proton ignored too, logging a FIXME per PSO.)
++    state_desc.RasterizerState.ForcedSampleCount =
++        RovMsaaViaSampleDesc() ? 0 : uint32_t(1) << uint32_t(description.host_msaa_samples);
+   }
+ 
+   // Sample mask and description.
+   state_desc.SampleMask = UINT_MAX;
+   // TODO(Triang3l): 4x MSAA fallback when 2x isn't supported without ROV.
+   if (edram_rov_used) {
+-    state_desc.SampleDesc.Count = 1;
++    state_desc.SampleDesc.Count =
++        (msaa_sample_count > 1 && RovMsaaViaSampleDesc()) ? msaa_sample_count : 1;
+   } else {
+     assert_true(msaa_sample_count <= 4);
+     if (msaa_sample_count > 4) {

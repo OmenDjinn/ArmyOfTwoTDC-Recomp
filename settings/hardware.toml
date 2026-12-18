@@ -44,3 +44,10 @@ audio_maxqframes = 16
 
 # Frame rate for the game's frame pacer: 30 (the original) or 60 (experimental).
 ao2dc_frame_rate = 60
+
+# Frame rate above that (base game): the simulation keeps stepping at ao2dc_frame_rate and frames
+# are drawn up to this cap in between, the camera and characters placed by the engine's own
+# interpolation, as the first Army of Two PC port does. Menus and loading stay at ao2dc_frame_rate.
+# The emulated GPU decides how close it gets (about 65-75 FPS at resolution_scale 2, 100 at 1).
+# 0 = off.
+ao2dc_fps_target = 120

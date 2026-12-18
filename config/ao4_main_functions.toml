@@ -862,6 +862,51 @@ name = "Ao2dcWaitForTaskFunction"
 registers = ["r11", "r3", "r31"]
 jump_address_on_true = 0x83240660
 
+# Idle job workers waking each other (ao2dc_job_wake_fix / ao2dc_job_wake_stats,
+# src/main_hooks/job_wake_hook.cpp). sub_83241030 (queue vtable slot 0, register a waiter node) at
+# 0x8324105C, after the node push and before the job-count test (r31 = queue, r4 = node); true skips
+# running the waiter list.
+[[midasm_hook]]
+address = 0x8324105C
+name = "Ao2dcJobWaiterRegistered"
+registers = ["r31", "r4"]
+jump_address_on_true = 0x83241070
+
+# Worker loop sub_83242628: the idle wait `bl 0x83a55000` (r3 = event, r4 = timeout) and the job run
+# `bl 0x83242370` (statistics only).
+[[midasm_hook]]
+address = 0x832428F8
+name = "Ao2dcJobWorkerIdleWait"
+registers = ["r3", "r4"]
+
+[[midasm_hook]]
+address = 0x83242944
+name = "Ao2dcJobWorkerRunJob"
+registers = []
+
+# Waiting for a job counter spinning a core (ao2dc_job_wait_sleep / ao2dc_job_wait_stats,
+# src/main_hooks/job_wake_hook.cpp): sub_83240E28 (signal a waiter list word) at 0x83240E84 after
+# its compare-and-swap (r3 = the word), and sub_82D9E780's yield `bl 0x83a55300` at 0x82D9E808
+# (r28 = counter, r29 = helper context; true skips the yield).
+[[midasm_hook]]
+address = 0x83240E84
+name = "Ao2dcJobSignal"
+registers = ["r3"]
+
+[[midasm_hook]]
+address = 0x82D9E808
+name = "Ao2dcJobCounterWaitYield"
+registers = ["r28", "r29"]
+jump_address_on_true = 0x82D9E80C
+
+# D3D fence wait spinning a core (ao2dc_gpu_fence_sleep / ao2dc_gpu_fence_stats,
+# src/main_hooks/gpu_fence_wait_hook.cpp): sub_82CC1B48 at 0x82CC1C04, before the poll
+# `bl 0x82cb0110` (r31 = device, r30 = fence).
+[[midasm_hook]]
+address = 0x82CC1C04
+name = "Ao2dcGpuFenceWaitPoll"
+registers = ["r31", "r30"]
+
 # Optional 60 FPS (ao2dc_frame_rate, src/main_hooks/frame_rate_hook.cpp).
 # Frame pacer: 0x82EED238 in sub_82EED220, right after `lwz r29,44(r3)` (r3 = pacer, r29 = settings).
 [[midasm_hook]]
@@ -887,6 +932,37 @@ registers = ["r5"]
 address = 0x82CB85EC
 name = "Ao2dcFlipInterval"
 registers = ["r29"]
+
+# Frame rate above the simulation rate (ao2dc_fps_target, src/main_hooks/frame_rate_hook.cpp):
+# Frame sub_82CD6888 at 0x82CD6A28, before `lwz r3,912(r31)` / `bl 0x82ee73d8` (SetMode of the main
+# pacer; r4 = the chosen mode, r31 = the engine). Both mode paths reach this label.
+[[midasm_hook]]
+address = 0x82CD6A28
+name = "Ao2dcPacerMode"
+registers = ["r4", "r31"]
+
+# Frame time smoothing (ao2dc_fps_smoothing): Frame sub_82CD6888 at 0x82CD6A94, right after the main
+# pacer's tick `bl 0x82eed220` and before Frame reads the frame time (r31 = the engine).
+[[midasm_hook]]
+address = 0x82CD6A94
+name = "Ao2dcFrameTimeSmoothing"
+registers = ["r31"]
+
+# Drawn camera between simulation steps (ao2dc_camera_interp, src/main_hooks/camera_interp_hook.cpp).
+# The game's sub-step camera sampler sub_82F61908 is limited to slow motion: 0x82F619C4
+# `bge cr6,0x82f61acc` returns 0 when TimeScale >= 1; true continues at 0x82F619C8.
+[[midasm_hook]]
+address = 0x82F619C4
+name = "Ao2dcCameraSampleGate"
+registers = []
+jump_address_on_true = 0x82F619C8
+
+# The render views of a frame (sub_82F63188) at 0x82F63304, right after `bl 0x82f61908`
+# (r3 = the sampler's result, r29 = view k, r30 = k, r24 = sim, r1 = stack: out matrix at r1+112).
+[[midasm_hook]]
+address = 0x82F63304
+name = "Ao2dcCameraView"
+registers = ["r3", "r29", "r30", "r24", "r1"]
 
 # EA-XAS decoder diagnostics (ao2dc_xas_check, src/main_hooks/xas_check_hook.cpp).
 # sub_8388FE88: 0x8388FE9C is the first input load (r4 = block, r5 = output); 0x83890268 follows

@@ -45,17 +45,48 @@ elseif(AO2DC_TU_COUNT EQUAL 1)
     endif()
     set(AO2DC_TITLE_UPDATE_PACKAGE "${AO2DC_TU_FILES}")
     set(AO2DC_MAIN_HINTS "${CMAKE_CURRENT_SOURCE_DIR}/config/ao4_main_functions_tu1.toml")
-    # Prefixes the codegen command (the only custom command in this directory).
+    # Prefixes the custom commands in this directory (codegen, and the no-op after it below).
     set_property(DIRECTORY PROPERTY RULE_LAUNCH_CUSTOM
         "\"${CMAKE_COMMAND}\" -E env \"REX_UPDATE_DATA_ROOT=${AO2DC_TITLE_UPDATE_PACKAGE}\"")
     message(STATUS "Title Update 1: ${AO2DC_TITLE_UPDATE_PACKAGE}")
 else()
     message(STATUS "Title update: none (title_update/ is empty)")
 endif()
+# Cross build on Linux (cmake/toolchain-linux-to-win64.cmake): the recompiler is a Windows exe,
+# run through Wine with its path arguments in Z:\ form.
+if(CMAKE_CROSSCOMPILING AND CMAKE_HOST_UNIX)
+    get_property(_ao2dc_launch DIRECTORY PROPERTY RULE_LAUNCH_CUSTOM)
+    set_property(DIRECTORY PROPERTY RULE_LAUNCH_CUSTOM
+        "${_ao2dc_launch} \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/wine-launch.sh\"")
+endif()
 # Only rewritten when the content changes, so the recompiler reruns exactly when the choice does.
 configure_file("${AO2DC_MAIN_HINTS}" "${CMAKE_CURRENT_SOURCE_DIR}/config/ao4_main_functions_active.toml" COPYONLY)
 
 include(generated/rexglue.cmake)
+
+# generated/rexglue.cmake (rewritten by codegen) declares only the entrypoint sources as outputs of
+# the codegen step, so Ninja judged the AO4_Main / Engine_BuildInfo compile steps up to date before
+# codegen rewrote their sources: a changed hook reached the DLL one build late. Declare every module
+# source as an output of a no-op step that follows codegen. With Ninja's restat the object is rebuilt
+# only if codegen really rewrote its source.
+set(AO2DC_MODULE_SOURCES)
+file(GLOB _ao2dc_module_lists "${CMAKE_CURRENT_SOURCE_DIR}/generated/*/sources.cmake")
+foreach(_ao2dc_list ${_ao2dc_module_lists})
+    if(NOT _ao2dc_list MATCHES "/generated/default/")
+        unset(GENERATED_SOURCES)
+        include("${_ao2dc_list}")
+        list(APPEND AO2DC_MODULE_SOURCES ${GENERATED_SOURCES})
+        unset(GENERATED_SOURCES)
+    endif()
+endforeach()
+if(AO2DC_MODULE_SOURCES)
+    add_custom_command(
+        OUTPUT ${AO2DC_MODULE_SOURCES}
+        COMMAND ${CMAKE_COMMAND} -E true
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/codegen.build.stamp"
+        COMMENT ""
+        VERBATIM)
+endif()
 
 # Built in-tree, the SDK writes its DLLs into its own source folder and they are only copied next
 # to ao2dc.exe when the exe relinks. Build them next to the exe instead, so an SDK-only change
@@ -108,8 +139,11 @@ endif()
 if(TARGET ao2dc_AO4_Main)
     target_sources(ao2dc_AO4_Main PRIVATE
         src/main_hooks/task_wait_hook.cpp
+        src/main_hooks/job_wake_hook.cpp
+        src/main_hooks/gpu_fence_wait_hook.cpp
         src/main_hooks/stack_sampler.cpp
         src/main_hooks/frame_rate_hook.cpp
+        src/main_hooks/camera_interp_hook.cpp
         src/main_hooks/xas_check_hook.cpp
         src/main_hooks/filter_recorder.cpp
         src/main_hooks/mix_writer_probe.cpp

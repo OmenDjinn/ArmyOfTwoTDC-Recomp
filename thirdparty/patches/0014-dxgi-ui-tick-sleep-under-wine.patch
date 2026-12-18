@@ -1,0 +1,144 @@
+diff --git a/include/rex/thread.h b/include/rex/thread.h
+index 30b207dd..39757dda 100644
+--- a/include/rex/thread.h
++++ b/include/rex/thread.h
+@@ -111,6 +111,9 @@ void MaybeYield();
+ // Memory barrier (request - may be ignored).
+ void SyncMemory();
+ 
++// Local change (AO2DC): true when the process runs under Wine / Proton.
++bool IsHostWine();
++
+ // Sleeps the current thread for at least as long as the given duration.
+ void Sleep(std::chrono::microseconds duration);
+ template <typename Rep, typename Period>
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 9ac8d15f..d607664b 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -192,6 +192,11 @@ void SyncMemory() {
+   __sync_synchronize();
+ }
+ 
++// Local change (AO2DC): see thread.h.
++bool IsHostWine() {
++  return false;
++}
++
+ void Sleep(std::chrono::microseconds duration) {
+   timespec rqtp = DurationToTimeSpec(duration);
+   timespec rmtp = {};
+diff --git a/src/core/threading_win.cpp b/src/core/threading_win.cpp
+index 896dfec4..6685c2f8 100644
+--- a/src/core/threading_win.cpp
++++ b/src/core/threading_win.cpp
+@@ -93,6 +93,15 @@ void SyncMemory() {
+   MemoryBarrier();
+ }
+ 
++// Local change (AO2DC): see thread.h.
++bool IsHostWine() {
++  static const bool wine = [] {
++    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
++    return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
++  }();
++  return wine;
++}
++
+ void Sleep(std::chrono::microseconds duration) {
+   if (duration.count() < 100) {
+     MaybeYield();
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index d50b7c28..4ce6f217 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -12,12 +12,16 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cctype>
++#include <chrono>
++#include <string>
++#include <thread>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+ #include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/platform.h>
++#include <rex/thread.h>
+ #include <rex/ui/presenter.h>
+ #include <rex/ui/window.h>
+ 
+@@ -26,6 +30,13 @@
+ #include <ffx_api/ffx_upscale.h>
+ #endif
+ 
++REXCVAR_DEFINE_STRING(dxgi_ui_tick_sleep, "auto", "UI/Presenter",
++                      "Pace UI ticks by sleeping one refresh period instead of "
++                      "IDXGIOutput::WaitForVBlank (which spins a CPU core under DXVK). auto = on "
++                      "under Wine, true, false")
++    .allowed({"auto", "true", "false"})
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
+                     "Allow presentation from non-UI thread");
+ 
+@@ -1640,8 +1651,42 @@ Microsoft::WRL::ComPtr<IDXGIOutput> Presenter::GetDXGIOutputForMonitor(IDXGIFact
+   return nullptr;
+ }
+ 
++// Local change (AO2DC): DXVK (Proton/Wine) implements IDXGIOutput::WaitForVBlank by spinning on
++// QueryPerformanceCounter until the computed vblank time, so this thread kept a whole CPU core busy.
++// There, sleep for one refresh period of the output's monitor instead (the UI ticks only pace UI
++// painting, they don't need the exact vblank).
++static bool DXGIUITickSleepInsteadOfVBlank() {
++  static const bool value = [] {
++    const std::string& mode = REXCVAR_GET(dxgi_ui_tick_sleep);
++    if (mode == "true") {
++      return true;
++    }
++    if (mode == "false") {
++      return false;
++    }
++    return rex::thread::IsHostWine();
++  }();
++  return value;
++}
++
++static std::chrono::nanoseconds DXGIOutputRefreshPeriod(IDXGIOutput* output) {
++  uint32_t hz = 60;
++  DXGI_OUTPUT_DESC desc;
++  if (output && SUCCEEDED(output->GetDesc(&desc))) {
++    DEVMODEW mode = {};
++    mode.dmSize = sizeof(mode);
++    if (EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) &&
++        mode.dmDisplayFrequency > 1) {
++      hz = mode.dmDisplayFrequency;
++    }
++  }
++  return std::chrono::nanoseconds(1000000000ull / hz);
++}
++
+ void Presenter::DXGIUITickThread() {
+   std::unique_lock<std::mutex> dxgi_ui_tick_lock(dxgi_ui_tick_mutex_);
++  const bool sleep_ticks = DXGIUITickSleepInsteadOfVBlank();
++  std::chrono::steady_clock::time_point next_tick = std::chrono::steady_clock::now();
+   while (true) {
+     if (dxgi_ui_tick_thread_shutdown_) {
+       return;
+@@ -1657,7 +1702,14 @@ void Presenter::DXGIUITickThread() {
+     {
+       Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_output = dxgi_ui_tick_output_;
+       dxgi_ui_tick_lock.unlock();
+-      wait_succeeded = SUCCEEDED(dxgi_ui_tick_output_->WaitForVBlank());
++      if (sleep_ticks) {
++        auto now = std::chrono::steady_clock::now();
++        next_tick = std::max(next_tick + DXGIOutputRefreshPeriod(dxgi_output.Get()), now);
++        std::this_thread::sleep_until(next_tick);
++        wait_succeeded = true;
++      } else {
++        wait_succeeded = SUCCEEDED(dxgi_ui_tick_output_->WaitForVBlank());
++      }
+     }
+     dxgi_ui_tick_lock.lock();
+     if (wait_succeeded) {

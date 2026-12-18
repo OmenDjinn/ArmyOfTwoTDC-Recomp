@@ -1,0 +1,72 @@
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 3a2c509c..bfe63cd3 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -35,14 +35,22 @@ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-thro
+ REXCVAR_DEFINE_STRING(ao2dc_auto_press, "", "Input",
+                       "AO2DC test automation: press pad buttons of user 0 at times after the first "
+                       "input poll, e.g. \"20:A,30:START,40-90/1.5:A\" (seconds; FROM-TO/STEP repeats; "
+-                      "A B X Y START BACK UP DOWN LEFT RIGHT; held 0.2 s). Empty = off");
++                      "A B X Y START BACK UP DOWN LEFT RIGHT; held 0.2 s; sticks at half deflection: "
++                      "LX+ LX- LY+ LY- RX+ RX- RY+ RY-, e.g. \"200-230/0.2:RX+\" turns for 30 s). "
++                      "Empty = off");
+ 
+ namespace {
+-// AO2DC test automation: buttons from ao2dc_auto_press that are held at this moment.
+-uint16_t Ao2dcAutoPressButtons() {
++// AO2DC test automation: pad input from ao2dc_auto_press held at this moment.
++struct Ao2dcAutoPress {
++  uint16_t buttons = 0;
++  int16_t lx = 0, ly = 0, rx = 0, ry = 0;
++  bool any() const { return buttons || lx || ly || rx || ry; }
++};
++Ao2dcAutoPress Ao2dcAutoPressState() {
++  Ao2dcAutoPress out;
+   const std::string& spec = REXCVAR_GET(ao2dc_auto_press);
+   if (spec.empty()) {
+-    return 0;
++    return out;
+   }
+   static const auto start = std::chrono::steady_clock::now();
+   double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+@@ -77,6 +85,14 @@ uint16_t Ao2dcAutoPressButtons() {
+             buttons |= mask;
+           }
+         }
++        constexpr int16_t kHalf = 16384;
++        if (name.size() == 3 && (name[0] == 'L' || name[0] == 'R') &&
++            (name[1] == 'X' || name[1] == 'Y') && (name[2] == '+' || name[2] == '-')) {
++          const int16_t value = name[2] == '+' ? kHalf : int16_t(-kHalf);
++          int16_t& axis = name[0] == 'L' ? (name[1] == 'X' ? out.lx : out.ly)
++                                         : (name[1] == 'X' ? out.rx : out.ry);
++          axis = value;
++        }
+       }
+     }
+     if (comma == std::string::npos) {
+@@ -84,7 +100,8 @@ uint16_t Ao2dcAutoPressButtons() {
+     }
+     pos = comma + 1;
+   }
+-  return buttons;
++  out.buttons = buttons;
++  return out;
+ }
+ }  // namespace
+ 
+@@ -303,8 +320,13 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   }
+ 
+   if (user_index == 0) {
+-    if (uint16_t auto_buttons = Ao2dcAutoPressButtons()) {
+-      merged.gamepad.buttons = uint16_t(uint16_t(merged.gamepad.buttons) | auto_buttons);
++    const Ao2dcAutoPress auto_press = Ao2dcAutoPressState();
++    if (auto_press.any()) {
++      merged.gamepad.buttons = uint16_t(uint16_t(merged.gamepad.buttons) | auto_press.buttons);
++      if (auto_press.lx) merged.gamepad.thumb_lx = auto_press.lx;
++      if (auto_press.ly) merged.gamepad.thumb_ly = auto_press.ly;
++      if (auto_press.rx) merged.gamepad.thumb_rx = auto_press.rx;
++      if (auto_press.ry) merged.gamepad.thumb_ry = auto_press.ry;
+       merged.packet_number = uint32_t(merged.packet_number) + 1;
+       any = true;
+     }

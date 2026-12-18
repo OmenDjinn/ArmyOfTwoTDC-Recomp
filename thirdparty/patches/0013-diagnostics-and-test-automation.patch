@@ -1,0 +1,981 @@
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 2ba00cf6..5000a658 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -366,6 +366,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool UpdateBindings(const D3D12Shader* vertex_shader, const D3D12Shader* pixel_shader,
+                       ID3D12RootSignature* root_signature, bool shared_memory_is_uav);
+   bool IssueCopy_ReadbackResolvePath();
++  // AO2DC diagnostics (ao2dc_dump_resolves): save the bytes a resolve wrote to shared memory.
++  void Ao2dcDumpResolveRange(uint32_t written_address, uint32_t written_length);
+   void CopyMemexportRangesBeforeDraw();
+   bool QueueMemexportReadback(uint32_t total_size);
+   void ApplyMemexportReadbacks(bool await);
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index d26cd4fb..9b773267 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -81,6 +81,10 @@ class TextureCache {
+   virtual void BeginFrame();
+ 
+   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
++  // AO2DC diagnostics: whether any page of the range holds scaled resolve data.
++  bool Ao2dcIsRangeScaledResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
++    return IsRangeScaledResolved(start_unscaled, length_unscaled);
++  }
+   // Ensures the memory backing the range in the scaled resolve address space is
+   // allocated and returns whether it is.
+   virtual bool EnsureScaledResolveMemoryCommitted(uint32_t /*start_unscaled*/,
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 50136198..fa2d834f 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -16,6 +16,7 @@
+ #include <algorithm>
+ #include <cstdarg>
+ #include <cstring>
++#include <set>
+ #include <sstream>
+ #include <utility>
+ 
+@@ -36,9 +37,12 @@
+ #include <rex/ui/d3d12/d3d12_presenter.h>
+ #include <rex/ui/d3d12/d3d12_util.h>
+ #include <rex/ui/renderdoc_api.h>
++#include <cmath>
+ #include <cstdio>
++#include <filesystem>
+ #include <memory>
+ #include <string>
++#include <thread>
+ 
+ REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+@@ -52,12 +56,33 @@ REXCVAR_DEFINE_INT32(readback_resolve_small_bytes, 16384, "GPU",
+ REXCVAR_DEFINE_INT32(ao2dc_dump_frame_at, 0, "GPU",
+                      "AO2DC diagnostics: log the resolves and draw scissors of the frame after "
+                      "this swap number (0 = off)");
++REXCVAR_DEFINE_BOOL(ao2dc_dump_resolves, false, "GPU",
++                    "AO2DC diagnostics: in the ao2dc_dump_frame_at frame, also save the bytes of "
++                    "every resolve to logs\\dump\\ (unscaled only)");
+ REXCVAR_DEFINE_BOOL(ao2dc_disable_ssao, true, "GPU",
+                     "AO2DC: replace the game's screen-space ambient occlusion with none (its "
+                     "emulated result is striped)");
+ REXCVAR_DEFINE_BOOL(ao2dc_occlusion_log, false, "GPU/D3D12",
+                     "AO2DC diagnostics: once a second, log the guest occlusion queries (begins, "
+                     "ends with the host sample count per query address, fallbacks and why)");
++REXCVAR_DEFINE_BOOL(ao2dc_readback_stats, false, "GPU",
++                    "AO2DC diagnostics: once a second, log for every read-back resolve range of a "
++                    "16- or 32-bit float format how many values the CPU got that were NaN, "
++                    "infinite or zero, and their largest magnitude and mean");
++REXCVAR_DEFINE_INT32(ao2dc_capture_interval_ms, 0, "GPU",
++                     "AO2DC test automation: every N ms save the guest output to "
++                     "logs/capture/tSSSS.S.ppm (seconds since the first swap). 0 = off");
++REXCVAR_DEFINE_INT32(ao2dc_capture_width, 640, "GPU",
++                     "AO2DC test automation: width of the saved captures (nearest-neighbour)");
++REXCVAR_DECLARE(bool, ao2dc_log_unscaled_readers);  // texture/cache.cpp
++REXCVAR_DEFINE_STRING(ao2dc_invalidate_range, "", "GPU",
++                      "AO2DC diagnostics: at every swap, mark this guest physical range as "
++                      "changed by the CPU so textures over it reload from guest memory "
++                      "(\"start:length\", hex). Empty = off");
++REXCVAR_DEFINE_INT32(ao2dc_dump_on_black, 0, "GPU",
++                     "AO2DC diagnostics (with ao2dc_capture_interval_ms and ao2dc_dump_resolves): "
++                     "after this many seconds, when a capture is completely black after a lit "
++                     "one, dump the next frame's resolves and draws (twice at most). 0 = off");
+ namespace rex::kernel::xboxkrnl {
+ uint64_t Ao2dcGuestSwapCount();  // xboxkrnl_video.cpp (rexruntime)
+ }
+@@ -122,6 +147,193 @@ void Ao2dcOcclFlush(bool host_available) {
+   ao2dc_occl = {};
+   ao2dc_occl.next = next;
+ }
++
++// ao2dc_readback_stats: per read-back range, what the CPU received (command processor thread).
++struct Ao2dcReadbackStat {
++  uint64_t copies = 0, values = 0, nan = 0, inf = 0, zero = 0;
++  double max_abs = 0.0, sum = 0.0;
++  uint32_t format = 0, endian = 0;
++  std::string first;  // first texel of the latest copy, for small ranges
++};
++std::map<std::pair<uint32_t, uint32_t>, Ao2dcReadbackStat> ao2dc_readback_stats;
++std::chrono::steady_clock::time_point ao2dc_readback_stats_next = std::chrono::steady_clock::now();
++
++float Ao2dcHalfToFloat(uint16_t h) {
++  const uint32_t sign = uint32_t(h >> 15) << 31;
++  uint32_t exponent = (h >> 10) & 31, mantissa = h & 0x3FF, bits;
++  if (!exponent) {
++    if (!mantissa) {
++      bits = sign;
++    } else {
++      // Subnormal half: normalize.
++      exponent = 127 - 15 + 1;
++      while (!(mantissa & 0x400)) {
++        mantissa <<= 1;
++        --exponent;
++      }
++      bits = sign | (exponent << 23) | ((mantissa & 0x3FF) << 13);
++    }
++  } else {
++    bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
++  }
++  float value;
++  std::memcpy(&value, &bits, sizeof(value));
++  return value;
++}
++
++// Data is guest memory (big-endian). 16-bit float formats: each aligned 16-bit word is one
++// half (k8in16 or k8in32 only change the component order). 32-bit float formats: k8in32 words.
++void Ao2dcReadbackStatsAdd(uint32_t address, uint32_t length, const uint8_t* data, uint32_t format,
++                           uint32_t endian) {
++  const bool f16 = format == uint32_t(rex::graphics::xenos::TextureFormat::k_16_FLOAT) ||
++                   format == uint32_t(rex::graphics::xenos::TextureFormat::k_16_16_FLOAT) ||
++                   format == uint32_t(rex::graphics::xenos::TextureFormat::k_16_16_16_16_FLOAT);
++  const bool f32 = format == uint32_t(rex::graphics::xenos::TextureFormat::k_32_FLOAT) ||
++                   format == uint32_t(rex::graphics::xenos::TextureFormat::k_32_32_FLOAT) ||
++                   format == uint32_t(rex::graphics::xenos::TextureFormat::k_32_32_32_32_FLOAT);
++  if (!f16 && !f32) {
++    return;
++  }
++  Ao2dcReadbackStat& s = ao2dc_readback_stats[{address, length}];
++  ++s.copies;
++  s.format = format;
++  s.endian = endian;
++  auto add = [&s](float v) {
++    if (std::isnan(v)) {
++      ++s.nan;
++    } else if (std::isinf(v)) {
++      ++s.inf;
++    } else {
++      ++s.values;
++      s.sum += v;
++      s.max_abs = std::max(s.max_abs, double(std::fabs(v)));
++      if (v == 0.0f) {
++        ++s.zero;
++      }
++    }
++  };
++  const uint32_t step = f16 ? 2 : 4;
++  for (uint32_t i = 0; i + step <= length; i += step) {
++    if (f16) {
++      add(Ao2dcHalfToFloat(uint16_t((uint32_t(data[i]) << 8) | data[i + 1])));
++    } else {
++      const uint32_t bits = (uint32_t(data[i]) << 24) | (uint32_t(data[i + 1]) << 16) |
++                            (uint32_t(data[i + 2]) << 8) | data[i + 3];
++      float v;
++      std::memcpy(&v, &bits, sizeof(v));
++      add(v);
++    }
++  }
++  if (length <= 4096) {
++    s.first.clear();
++    const uint32_t texel_bytes = std::min<uint32_t>(length, f16 ? 8 : 16);
++    for (uint32_t i = 0; i + step <= texel_bytes; i += step) {
++      float v;
++      if (f16) {
++        v = Ao2dcHalfToFloat(uint16_t((uint32_t(data[i]) << 8) | data[i + 1]));
++      } else {
++        const uint32_t bits = (uint32_t(data[i]) << 24) | (uint32_t(data[i + 1]) << 16) |
++                              (uint32_t(data[i + 2]) << 8) | data[i + 3];
++        std::memcpy(&v, &bits, sizeof(v));
++      }
++      s.first += fmt::format(" {:g}", v);
++    }
++  }
++}
++
++void Ao2dcReadbackStatsFlush() {
++  const auto now = std::chrono::steady_clock::now();
++  if (now < ao2dc_readback_stats_next) {
++    return;
++  }
++  ao2dc_readback_stats_next = now + std::chrono::seconds(1);
++  for (const auto& [key, s] : ao2dc_readback_stats) {
++    REXGPU_INFO("Readback stats {:08X}+{} fmt {} endian {}: {} copies, {} values, nan {}, inf {}, "
++                "zero {}, max {:g}, mean {:g}{}{}",
++                key.first, key.second, s.format, s.endian, s.copies, s.values, s.nan, s.inf, s.zero,
++                s.max_abs, s.values ? s.sum / double(s.values) : 0.0,
++                s.first.empty() ? "" : ", first texel", s.first);
++  }
++  ao2dc_readback_stats.clear();
++}
++
++// ao2dc_dump_on_black: set by the capture thread, taken by IssueSwap.
++std::atomic<bool> ao2dc_black_dump_request{false};
++
++// ao2dc_capture_interval_ms: save the guest output on a worker thread (the presenter's capture is
++// callable from any thread), nearest-neighbour downscaled to ao2dc_capture_width, as binary PPM.
++void Ao2dcMaybeCapture(rex::ui::Presenter* presenter) {
++  const int32_t interval_ms = REXCVAR_GET(ao2dc_capture_interval_ms);
++  if (interval_ms <= 0 || !presenter) {
++    return;
++  }
++  static const auto start = std::chrono::steady_clock::now();
++  static std::atomic<bool> busy{false};
++  static int64_t next_ms = 0;
++  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                             std::chrono::steady_clock::now() - start)
++                             .count();
++  if (now_ms < next_ms || busy.load(std::memory_order_acquire)) {
++    return;
++  }
++  next_ms = (now_ms / interval_ms + 1) * interval_ms;
++  busy.store(true, std::memory_order_release);
++  const uint32_t width_max = uint32_t(std::max(REXCVAR_GET(ao2dc_capture_width), int32_t(16)));
++  std::thread([presenter, now_ms, width_max]() {
++    rex::ui::RawImage image;
++    if (presenter->CaptureGuestOutput(image) && image.width && image.height) {
++      const uint32_t out_w = std::min(image.width, width_max);
++      const uint32_t out_h =
++          std::max(uint32_t(1), uint32_t(uint64_t(image.height) * out_w / image.width));
++      std::vector<uint8_t> rgb(size_t(out_w) * out_h * 3);
++      uint8_t max_value = 0;
++      for (uint32_t y = 0; y < out_h; ++y) {
++        const uint8_t* row =
++            image.data.data() + size_t(uint64_t(y) * image.height / out_h) * image.stride;
++        for (uint32_t x = 0; x < out_w; ++x) {
++          const uint8_t* p = row + size_t(uint64_t(x) * image.width / out_w) * 4;
++          uint8_t* q = rgb.data() + (size_t(y) * out_w + x) * 3;
++          q[0] = p[0];
++          q[1] = p[1];
++          q[2] = p[2];
++          max_value = std::max({max_value, p[0], p[1], p[2]});
++        }
++      }
++      // ao2dc_dump_on_black: the output stayed completely black for three captures in a row
++      // (so the next frame is black too) after a lit one.
++      static int black_run = 0;
++      static bool lit_seen = false;
++      const int32_t dump_after_s = REXCVAR_GET(ao2dc_dump_on_black);
++      const bool black = max_value == 0;
++      black_run = black ? black_run + 1 : 0;
++      lit_seen = lit_seen || !black;
++      static bool black_episode = false;
++      if (black_run == 3 && lit_seen && dump_after_s > 0 &&
++          now_ms >= int64_t(dump_after_s) * 1000) {
++        REXGPU_INFO("Capture: black output since t={:.1f}s, dumping the next frame",
++                    double(now_ms) / 1000.0);
++        ao2dc_black_dump_request.store(true);
++        black_episode = true;
++      } else if (!black && black_episode) {
++        // The first lit frame after it, for comparison.
++        REXGPU_INFO("Capture: lit again at t={:.1f}s, dumping the next frame",
++                    double(now_ms) / 1000.0);
++        ao2dc_black_dump_request.store(true);
++        black_episode = false;
++      }
++      std::error_code ec;
++      std::filesystem::create_directories("logs/capture", ec);
++      char name[64];
++      std::snprintf(name, sizeof(name), "logs/capture/t%06.1f.ppm", double(now_ms) / 1000.0);
++      if (FILE* f = std::fopen(name, "wb")) {
++        std::fprintf(f, "P6\n%u %u\n255\n", out_w, out_h);
++        std::fwrite(rgb.data(), 1, rgb.size(), f);
++        std::fclose(f);
++      }
++    }
++    busy.store(false, std::memory_order_release);
++  }).detach();
++}
+ }  // namespace
+ REXCVAR_DEFINE_BOOL(ao2dc_log_memexport, false, "GPU/D3D12",
+                     "AO2DC diagnostics: log the memory-export ranges read back in each Perf interval");
+@@ -2052,6 +2264,12 @@ struct Ao2dcPerf {
+   uint64_t resolve_readbacks = 0;
+   uint64_t resolve_readback_bytes = 0;
+   uint64_t resolve_readback_stalls = 0;
++  // Delayed resolve readbacks that had to wait for the GPU to finish the previous copy, and ones
++  // skipped because it was in the open submission or never made.
++  uint64_t resolve_readback_waits = 0;
++  uint64_t resolve_readback_skips = 0;
++  // Frames the guest CPU was ahead of the command processor, sampled at each swap.
++  int64_t lag_sum = 0, lag_max = INT64_MIN;
+   uint64_t memexport_queued = 0;
+   uint64_t memexport_flush_stalls = 0;
+   uint64_t memexport_swap_stalls = 0;
+@@ -2088,6 +2306,11 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+     ao2dc_perf_.memexport_swap_stalls += ao2dc_perf_.memexport_flush_stalls - stalls_before;
+   }
+   ++ao2dc_perf_.swaps;
++  {
++    const int64_t lag = Ao2dcCpLag();
++    ao2dc_perf_.lag_sum += lag;
++    ao2dc_perf_.lag_max = std::max(ao2dc_perf_.lag_max, lag);
++  }
+   {
+     uint64_t now_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+@@ -2107,10 +2330,17 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+     static uint64_t swap_number = 0;
+     ++swap_number;
+     int32_t dump_at = REXCVAR_GET(ao2dc_dump_frame_at);
++    const bool was_active = ao2dc_frame_dump_active;
+     ao2dc_frame_dump_active = dump_at > 0 && swap_number == uint64_t(dump_at);
++    // ao2dc_dump_on_black: the capture thread saw a black output after a lit one.
++    static int black_dumps = 0;
++    if (!ao2dc_frame_dump_active && ao2dc_black_dump_request.exchange(false) && black_dumps < 4) {
++      ++black_dumps;
++      ao2dc_frame_dump_active = true;
++    }
+     if (ao2dc_frame_dump_active) {
+       REXGPU_INFO("Frame dump: frame after swap {}", swap_number);
+-    } else if (dump_at > 0 && swap_number == uint64_t(dump_at) + 1) {
++    } else if (was_active) {
+       REXGPU_INFO("Frame dump: end");
+     }
+   }
+@@ -2123,17 +2353,21 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+     } else if (now_ms - ao2dc_perf_.last_log_ms >= 5000) {
+       double seconds = double(now_ms - ao2dc_perf_.last_log_ms) / 1000.0;
+       REXGPU_INFO(
+-          "Perf: {:.1f} fps, resolve readbacks {:.0f}/s ({:.1f} MB/s, {} stalls), memexport {} "
++          "Perf: {:.1f} fps, resolve readbacks {:.0f}/s ({:.1f} MB/s, {} stalls, {} waited for "
++          "the GPU, {} skipped), memexport {} "
+           "queued ({:.2f} MB/s), {} flush stalls ({} at swap, {:.1f} ms/s, max {:.1f} ms), "
+-          "worst frame {:.1f} ms, {} hitches",
++          "worst frame {:.1f} ms, {} hitches, CPU ahead {:.1f} (max {}) frames",
+           double(ao2dc_perf_.swaps) / seconds, double(ao2dc_perf_.resolve_readbacks) / seconds,
+           double(ao2dc_perf_.resolve_readback_bytes) / seconds / (1024.0 * 1024.0),
+-          ao2dc_perf_.resolve_readback_stalls, ao2dc_perf_.memexport_queued,
++          ao2dc_perf_.resolve_readback_stalls, ao2dc_perf_.resolve_readback_waits,
++          ao2dc_perf_.resolve_readback_skips, ao2dc_perf_.memexport_queued,
+           double(ao2dc_perf_.memexport_bytes) / seconds / (1024.0 * 1024.0),
+           ao2dc_perf_.memexport_flush_stalls, ao2dc_perf_.memexport_swap_stalls,
+           double(ao2dc_perf_.stall_us) / 1000.0 / seconds,
+           double(ao2dc_perf_.max_stall_us) / 1000.0, double(ao2dc_perf_.frame_us_max) / 1000.0,
+-          ao2dc_perf_.hitches);
++          ao2dc_perf_.hitches,
++          ao2dc_perf_.swaps ? double(ao2dc_perf_.lag_sum) / double(ao2dc_perf_.swaps) : 0.0,
++          ao2dc_perf_.lag_max == INT64_MIN ? 0 : ao2dc_perf_.lag_max);
+       if (REXCVAR_GET(ao2dc_log_memexport) && !ao2dc_perf_.memexports.empty()) {
+         std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> by_bytes;
+         for (const auto& [key, value] : ao2dc_perf_.memexports) {
+@@ -2175,6 +2409,18 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+     REXGPU_ERROR("IssueSwap: presenter is null");
+     return;
+   }
++  // AO2DC test automation / diagnostics (all off by default).
++  Ao2dcMaybeCapture(presenter);
++  {
++    const std::string& range = REXCVAR_GET(ao2dc_invalidate_range);
++    unsigned start = 0, length = 0;
++    if (!range.empty() && std::sscanf(range.c_str(), "%x:%x", &start, &length) == 2 && length) {
++      shared_memory_->MemoryInvalidationCallback(start, length, true);
++    }
++  }
++  if (REXCVAR_GET(ao2dc_readback_stats)) {
++    Ao2dcReadbackStatsFlush();
++  }
+ 
+   // In case the swap command is the only one in the frame.
+   if (!BeginSubmission(true)) {
+@@ -2790,6 +3036,80 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   scissor.extent[0] *= draw_resolution_scale_x;
+   scissor.extent[1] *= draw_resolution_scale_y;
+ 
++  if (ao2dc_frame_dump_active) {
++    // AO2DC diagnostics: one line per draw of the dumped frame.
++    const Shader* dump_ps = active_pixel_shader();
++    std::string textures;
++    for (uint32_t i = 0, m = used_texture_mask; m; ++i, m >>= 1) {
++      if (!(m & 1)) {
++        continue;
++      }
++      xenos::xe_gpu_texture_fetch_t f = regs.GetTextureFetch(i);
++      const uint32_t base = uint32_t(f.base_address) << 12;
++      uint32_t w, h, d = 1;
++      if (f.dimension == xenos::DataDimension::k3D) {
++        w = uint32_t(f.size_3d.width) + 1;
++        h = uint32_t(f.size_3d.height) + 1;
++        d = uint32_t(f.size_3d.depth) + 1;
++      } else {
++        w = uint32_t(f.size_2d.width) + 1;
++        h = uint32_t(f.size_2d.height) + 1;
++      }
++      textures += fmt::format(" t{}:{:08X}/f{}/{}x{}{}/p{}{}", i, base, uint32_t(f.format), w, h,
++                              d > 1 ? fmt::format("x{}", d) : std::string(),
++                              uint32_t(f.pitch) << 5, f.tiled ? "" : "L");
++      // Small textures: whether the cache takes them from scaled resolve data, and what guest
++      // memory holds (FNV-1a hash, share of zero bytes).
++      const FormatInfo* tex_info = FormatInfo::Get(uint32_t(f.format));
++      const uint64_t bytes = uint64_t(rex::align(w, 32u)) * rex::align(h, 32u) * d *
++                             (tex_info ? tex_info->bits_per_pixel : 32) / 8;
++      if (bytes && bytes <= 512 * 1024) {
++        const bool scaled = texture_cache_->IsDrawResolutionScaled() &&
++                            texture_cache_->Ao2dcIsRangeScaledResolved(base, uint32_t(bytes));
++        uint64_t hash = 1469598103934665603ull, zero = 0;
++        if (const uint8_t* mem = memory_->TranslatePhysical(base)) {
++          for (uint64_t k = 0; k < bytes; ++k) {
++            hash = (hash ^ mem[k]) * 1099511628211ull;
++            zero += mem[k] == 0;
++          }
++        }
++        textures += fmt::format("[{}mem {:08X} z{}%]", scaled ? "SCALED " : "",
++                                uint32_t(hash ^ (hash >> 32)), zero * 100 / bytes);
++        // 3D textures (the color-grading LUT): keep each distinct content once.
++        if (d > 1) {
++          if (const uint8_t* mem = memory_->TranslatePhysical(base)) {
++            std::error_code ec;
++            std::filesystem::create_directories("logs/dump", ec);
++            char name[96];
++            std::snprintf(name, sizeof(name), "logs/dump/tex_%08X_%08X.bin", base,
++                          uint32_t(hash ^ (hash >> 32)));
++            if (!std::filesystem::exists(name, ec)) {
++              if (FILE* out = std::fopen(name, "wb")) {
++                std::fwrite(mem, 1, size_t(bytes), out);
++                std::fclose(out);
++              }
++            }
++          }
++        }
++      }
++    }
++    REXGPU_INFO(
++        "Frame dump draw: prim {} n{} ps {:016X} surf {:08X} mode {:08X} c0 {:08X} c1 {:08X} "
++        "c2 {:08X} c3 {:08X} cmask {:08X} depth {:08X} dctl {:08X} woff {:08X} wsc {:08X}-{:08X} "
++        "ssc {:08X}-{:08X} vp {},{}+{}x{} sc {},{}+{}x{} rov {}{}",
++        uint32_t(primitive_type), index_count, dump_ps ? dump_ps->ucode_data_hash() : 0,
++        regs[XE_GPU_REG_RB_SURFACE_INFO], regs[XE_GPU_REG_RB_MODECONTROL],
++        regs[XE_GPU_REG_RB_COLOR_INFO], regs[XE_GPU_REG_RB_COLOR1_INFO],
++        regs[XE_GPU_REG_RB_COLOR2_INFO], regs[XE_GPU_REG_RB_COLOR3_INFO],
++        regs[XE_GPU_REG_RB_COLOR_MASK], regs[XE_GPU_REG_RB_DEPTH_INFO],
++        regs[XE_GPU_REG_RB_DEPTHCONTROL], regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET],
++        regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
++        regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL], regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR],
++        viewport_info.xy_offset[0], viewport_info.xy_offset[1], viewport_info.xy_extent[0],
++        viewport_info.xy_extent[1], scissor.offset[0], scissor.offset[1], scissor.extent[0],
++        scissor.extent[1], !host_render_targets_used, textures);
++  }
++
+   // Update viewport, scissor, blend factor and stencil reference.
+   UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
+ 
+@@ -2842,6 +3162,18 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+         continue;
+       }
++      // AO2DC diagnostics (ao2dc_log_unscaled_readers): vertex data read from memory holding
++      // scaled resolve data (the unscaled copy a scaled resolve doesn't write -
++      // render-to-vertex-buffer). Log each address once.
++      if (texture_cache_->IsDrawResolutionScaled() && REXCVAR_GET(ao2dc_log_unscaled_readers) &&
++          texture_cache_->Ao2dcIsRangeScaledResolved(vfetch_constant.address << 2,
++                                                    vfetch_constant.size << 2)) {
++        static std::set<uint32_t> logged_vfetch;
++        if (logged_vfetch.insert(vfetch_constant.address << 2).second) {
++          REXGPU_WARN("AO2DC: vertex fetch over scaled resolve data: 0x{:08X} size {}",
++                      vfetch_constant.address << 2, vfetch_constant.size << 2);
++        }
++      }
+       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+         REXGPU_ERROR(
+             "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
+@@ -3613,6 +3945,9 @@ bool D3D12CommandProcessor::IssueCopy() {
+     uint32_t written_address = 0, written_length = 0;
+     bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                                   written_address, written_length);
++    if (resolved && ao2dc_frame_dump_active && REXCVAR_GET(ao2dc_dump_resolves)) {
++      Ao2dcDumpResolveRange(written_address, written_length);
++    }
+     Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, written_address,
+                       written_length);
+     Ao2dcLogSmallResolve(*register_file_, written_address, written_length);
+@@ -3622,6 +3957,9 @@ bool D3D12CommandProcessor::IssueCopy() {
+   }
+   ao2dc_tiles_pending_ = {};
+   const bool ok = IssueCopy_ReadbackResolvePath();
++  if (ao2dc_tiles_pending_.length && ao2dc_frame_dump_active && REXCVAR_GET(ao2dc_dump_resolves)) {
++    Ao2dcDumpResolveRange(ao2dc_tiles_pending_.address, ao2dc_tiles_pending_.length);
++  }
+   if (ao2dc_tiles_pending_.length) {
+     Ao2dcTilesFullRangeAt(*memory_, *shared_memory_, ao2dc_tiles_pending_);
+     Ao2dcResolveFillAt(*memory_, *shared_memory_, ao2dc_tiles_pending_);
+@@ -3629,6 +3967,96 @@ bool D3D12CommandProcessor::IssueCopy() {
+   return ok;
+ }
+ 
++// AO2DC diagnostics: copy the range a resolve just wrote from the GPU's shared memory to a file in
++// logs\dump\ (waits for the GPU; only for the ao2dc_dump_frame_at frame). File name: sequence,
++// written address, destination base, xenos format, pitch, height, endian. Unscaled only.
++void D3D12CommandProcessor::Ao2dcDumpResolveRange(uint32_t written_address,
++                                                  uint32_t written_length) {
++  static uint32_t sequence = 0;
++  if (!written_length) {
++    return;
++  }
++  // With resolution scaling the resolve wrote the scaled resolve buffer, not shared memory: dump
++  // the current scaled range raw (file name gets _s<sx>x<sy>_S<scaled start>).
++  const bool scaled = texture_cache_->IsDrawResolutionScaled();
++  uint64_t scaled_start = 0;
++  uint32_t copy_length = written_length;
++  ID3D12Resource* scaled_buffer = nullptr;
++  uint64_t scaled_offset = 0;
++  if (scaled) {
++    scaled_start = texture_cache_->GetCurrentScaledResolveRangeStartScaled();
++    copy_length = uint32_t(texture_cache_->GetCurrentScaledResolveRangeLengthScaled());
++    scaled_buffer = texture_cache_->GetCurrentScaledResolveBufferResource();
++    uint64_t base = uint64_t(texture_cache_->GetCurrentScaledResolveBufferIndexPublic()) << 30;
++    if (!scaled_buffer || !copy_length || scaled_start < base) {
++      return;
++    }
++    scaled_offset = scaled_start - base;
++  }
++  const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
++  ID3D12Device* device = provider.GetDevice();
++  uint32_t size = AlignReadbackBufferSize(copy_length);
++  D3D12_RESOURCE_DESC buffer_desc;
++  ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
++  ID3D12Resource* buffer = nullptr;
++  if (FAILED(device->CreateCommittedResource(
++          &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
++          &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
++    REXGPU_ERROR("Resolve dump: failed to create a {} byte readback buffer", size);
++    return;
++  }
++  if (scaled) {
++    PushUAVBarrier(scaled_buffer);
++    texture_cache_->TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE_COPY_SOURCE);
++    SubmitBarriers();
++    deferred_command_list_.D3DCopyBufferRegion(buffer, 0, scaled_buffer, scaled_offset,
++                                               copy_length);
++    texture_cache_->TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    SubmitBarriers();
++  } else {
++    shared_memory_->UseAsCopySource();
++    SubmitBarriers();
++    deferred_command_list_.D3DCopyBufferRegion(buffer, 0, shared_memory_->GetBuffer(),
++                                               written_address, written_length);
++  }
++  const uint32_t written_length_1x = written_length;
++  written_length = copy_length;
++  if (AwaitAllQueueOperationsCompletion()) {
++    void* data = nullptr;
++    D3D12_RANGE read_range = {0, written_length};
++    if (SUCCEEDED(buffer->Map(0, &read_range, &data))) {
++      reg::RB_COPY_DEST_INFO dest_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
++      reg::RB_COPY_DEST_PITCH dest_pitch = register_file_->Get<reg::RB_COPY_DEST_PITCH>();
++      uint32_t dest_base = (*register_file_)[XE_GPU_REG_RB_COPY_DEST_BASE];
++      std::filesystem::create_directories("logs/dump");
++      char name[256];
++      if (scaled) {
++        std::snprintf(name, sizeof(name),
++                      "logs/dump/%03u_w%08X_b%08X_f%u_p%u_h%u_e%u_s%ux%u_S%llX_L%X.bin", sequence,
++                      written_address, dest_base, uint32_t(dest_info.copy_dest_format),
++                      uint32_t(dest_pitch.copy_dest_pitch), uint32_t(dest_pitch.copy_dest_height),
++                      uint32_t(dest_info.copy_dest_endian), texture_cache_->draw_resolution_scale_x(),
++                      texture_cache_->draw_resolution_scale_y(),
++                      (unsigned long long)scaled_start, written_length_1x);
++      } else {
++        std::snprintf(name, sizeof(name), "logs/dump/%03u_w%08X_b%08X_f%u_p%u_h%u_e%u.bin",
++                      sequence, written_address, dest_base, uint32_t(dest_info.copy_dest_format),
++                      uint32_t(dest_pitch.copy_dest_pitch), uint32_t(dest_pitch.copy_dest_height),
++                      uint32_t(dest_info.copy_dest_endian));
++      }
++      if (FILE* file = std::fopen(name, "wb")) {
++        std::fwrite(data, 1, written_length, file);
++        std::fclose(file);
++      }
++      D3D12_RANGE written_range = {0, 0};
++      buffer->Unmap(0, &written_range);
++      REXGPU_INFO("Resolve dump: {}", name);
++    }
++  }
++  ++sequence;
++  buffer->Release();
++}
++
+ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+   uint32_t written_address, written_length;
+   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
+@@ -3866,6 +4294,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+         shared_memory_->RangeWrittenByGpu(written_address, written_length);
+       }
+     }
++    if (destination && REXCVAR_GET(ao2dc_readback_stats)) {
++      const auto dest_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
++      Ao2dcReadbackStatsAdd(written_address, written_length, destination,
++                            uint32_t(dest_info.copy_dest_format),
++                            uint32_t(dest_info.copy_dest_endian));
++    }
+   }
+ 
+   rb.current_index = 1 - rb.current_index;
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 6d68aa61..e609105c 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -33,6 +33,9 @@
+ REXCVAR_DEFINE_INT32(ao2dc_log_texture_address, 0, "GPU",
+                      "AO2DC diagnostics: log fetch constants of textures at this guest physical "
+                      "address (0 = off)");
++REXCVAR_DEFINE_BOOL(ao2dc_log_unscaled_readers, false, "GPU",
++                    "AO2DC diagnostics: with resolution scaling, log textures and vertex fetches "
++                    "that read memory holding scaled resolve data unscaled (once each)");
+ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_render_to_texture, 24, "GPU",
+                      "Texture cache memory limit for render-to-texture (MB)")
+     .range(1, 256)
+@@ -819,6 +822,32 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+       key.scaled_resolve = 1;
+     }
+   }
++  // AO2DC diagnostics (ao2dc_log_unscaled_readers): an unscaled texture over memory holding
++  // scaled resolve data reads the unscaled shared memory, which a scaled resolve doesn't write.
++  // Log each one once.
++  if (IsDrawResolutionScaled() && !key.scaled_resolve && REXCVAR_GET(ao2dc_log_unscaled_readers)) {
++    texture_util::TextureGuestLayout layout = key.GetGuestLayout();
++    const bool base_scaled =
++        layout.base.level_data_extent_bytes &&
++        IsRangeScaledResolved(key.base_page << 12, layout.base.level_data_extent_bytes);
++    const bool mips_scaled =
++        layout.mips_total_extent_bytes &&
++        IsRangeScaledResolved(key.mip_page << 12, layout.mips_total_extent_bytes);
++    if (base_scaled || mips_scaled) {
++      static std::set<std::pair<uint32_t, uint32_t>> logged;
++      if (logged.insert({uint32_t(key.base_page), uint32_t(key.format)}).second) {
++        REXGPU_WARN("AO2DC: unscaled texture over scaled resolve data: 0x{:08X} format {} {}x{}x{} "
++                    "dim {} {} ({}){}",
++                    key.base_page << 12, uint32_t(key.format), key.GetWidth(), key.GetHeight(),
++                    key.GetDepthOrArraySize(), uint32_t(key.dimension),
++                    key.tiled ? "tiled" : "linear",
++                    !key.tiled ? "linear layout"
++                               : (IsScaledResolveSupportedForFormat(key) ? "?"
++                                                                         : "no scaled loader"),
++                    mips_scaled && !base_scaled ? " (mips only)" : "");
++      }
++    }
++  }
+ 
+   auto get_host_extent = [this, &key](uint32_t& host_width_out, uint32_t& host_height_out,
+                                       uint32_t& host_depth_or_array_size_out) {
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 813bb1c9..3a2c509c 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -10,7 +10,11 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
++#include <cstdlib>
++#include <string>
++#include <utility>
+ 
+ #include <rex/dbg.h>
+ #include <rex/input/device_assignment.h>
+@@ -28,6 +32,62 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
+     .allowed({"sdl", "xinput"});
+ 
+ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
++REXCVAR_DEFINE_STRING(ao2dc_auto_press, "", "Input",
++                      "AO2DC test automation: press pad buttons of user 0 at times after the first "
++                      "input poll, e.g. \"20:A,30:START,40-90/1.5:A\" (seconds; FROM-TO/STEP repeats; "
++                      "A B X Y START BACK UP DOWN LEFT RIGHT; held 0.2 s). Empty = off");
++
++namespace {
++// AO2DC test automation: buttons from ao2dc_auto_press that are held at this moment.
++uint16_t Ao2dcAutoPressButtons() {
++  const std::string& spec = REXCVAR_GET(ao2dc_auto_press);
++  if (spec.empty()) {
++    return 0;
++  }
++  static const auto start = std::chrono::steady_clock::now();
++  double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++  static const std::pair<const char*, uint16_t> kNames[] = {
++      {"A", 0x1000},     {"B", 0x2000},    {"X", 0x4000},    {"Y", 0x8000},     {"START", 0x0010},
++      {"BACK", 0x0020},  {"UP", 0x0001},   {"DOWN", 0x0002}, {"LEFT", 0x0004},  {"RIGHT", 0x0008}};
++  uint16_t buttons = 0;
++  size_t pos = 0;
++  while (pos < spec.size()) {
++    size_t comma = spec.find(',', pos);
++    std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
++    size_t colon = item.find(':');
++    if (colon != std::string::npos) {
++      // "T:BTN" once at T, or "FROM-TO/STEP:BTN" every STEP seconds from FROM until TO.
++      char* end = nullptr;
++      double at = std::strtod(item.c_str(), &end);
++      double until = at, step = 0.0;
++      if (end && *end == '-') {
++        until = std::strtod(end + 1, &end);
++        step = (end && *end == '/') ? std::strtod(end + 1, nullptr) : 1.5;
++      }
++      std::string name = item.substr(colon + 1);
++      bool held = false;
++      if (step > 0.0) {
++        held = now >= at && now <= until + 0.2 && std::fmod(now - at, step) < 0.2;
++      } else {
++        held = now >= at && now < at + 0.2;
++      }
++      if (held) {
++        for (const auto& [n, mask] : kNames) {
++          if (name == n) {
++            buttons |= mask;
++          }
++        }
++      }
++    }
++    if (comma == std::string::npos) {
++      break;
++    }
++    pos = comma + 1;
++  }
++  return buttons;
++}
++}  // namespace
++
+ namespace rex::input {
+ 
+ namespace {
+@@ -242,6 +302,13 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+     }
+   }
+ 
++  if (user_index == 0) {
++    if (uint16_t auto_buttons = Ao2dcAutoPressButtons()) {
++      merged.gamepad.buttons = uint16_t(uint16_t(merged.gamepad.buttons) | auto_buttons);
++      merged.packet_number = uint32_t(merged.packet_number) + 1;
++      any = true;
++    }
++  }
+   if (!any) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index 57fd1614..ad15c1fc 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -19,6 +19,7 @@
+ #include <vector>
+ 
+ #include <rex/chrono/clock.h>
++#include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/kernel/xboxkrnl/private.h>
+ #include <rex/kernel/xboxkrnl/threading.h>
+@@ -36,9 +37,14 @@
+ #include <rex/system/xthread.h>
+ #include <rex/system/xtimer.h>
+ #include <rex/system/xtypes.h>
++#include <rex/thread.h>
+ #include <rex/thread/atomic.h>
+ #include <rex/thread/mutex.h>
+ 
++namespace rex::system {
++void Ao2dcCountKernelCall(int what);  // xobject.cpp (ao2dc_kernel_call_stats)
++}
++
+ namespace rex::kernel::xboxkrnl {
+ using namespace rex::system;
+ using rex::runtime::current_ppc_context;
+@@ -375,6 +381,7 @@ u32 KeQueryPerformanceFrequency_entry() {
+ 
+ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 interval_ptr) {
+   XThread* thread = XThread::GetCurrentThread();
++  rex::system::Ao2dcCountKernelCall(*interval_ptr == 0 ? 2 : 3);
+ 
+   if (alertable) {
+     thread->DeliverAPCs();
+@@ -390,6 +397,7 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
+ }
+ 
+ u32 NtYieldExecution_entry() {
++  rex::system::Ao2dcCountKernelCall(1);
+   rex::thread::MaybeYield();
+   return X_STATUS_SUCCESS;
+ }
+@@ -473,6 +481,7 @@ uint32_t xeKeSetEvent(X_KEVENT* event_ptr, uint32_t increment, uint32_t wait) {
+ }
+ 
+ u32 KeSetEvent_entry(ppc_ptr_t<X_KEVENT> event_ptr, u32 increment, u32 wait) {
++  rex::system::Ao2dcCountKernelCall(0);
+   return xeKeSetEvent(event_ptr, increment, wait);
+ }
+ 
+@@ -544,6 +553,7 @@ uint32_t xeNtSetEvent(uint32_t handle, rex::be<uint32_t>* previous_state_ptr) {
+ }
+ 
+ u32 NtSetEvent_entry(u32 handle, mapped_u32 previous_state_ptr) {
++  rex::system::Ao2dcCountKernelCall(0);
+   return xeNtSetEvent(handle, previous_state_ptr);
+ }
+ 
+diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
+index 445f504a..a663d61a 100644
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -9,9 +9,13 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
++#include <chrono>
+ #include <vector>
+ 
+ #include <rex/chrono/clock.h>
++#include <rex/cvar.h>
++#include <rex/logging.h>
+ #include <rex/stream.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/util/string_utils.h>  // For TranslateAnsiStringAddress
+@@ -27,8 +31,123 @@
+ #include <rex/system/xsymboliclink.h>
+ #include <rex/system/xthread.h>
+ 
++REXCVAR_DEFINE_BOOL(ao2dc_kernel_call_stats, false, "Kernel",
++                    "AO2DC diagnostics: once a second, log how many guest waits happened (by "
++                    "timeout: zero, finite, infinite; and how they ended), and how many event "
++                    "sets, NtYieldExecution and KeDelayExecutionThread calls");
++
+ namespace rex::system {
+ 
++// AO2DC diagnostics (ao2dc_kernel_call_stats): kernel call rates. Any thread counts; whichever
++// thread crosses the second boundary logs and resets.
++namespace ao2dc_kstats {
++std::atomic<uint64_t> waits[3][3];  // [zero, finite, infinite][success, timeout, other]
++std::atomic<uint64_t> calls[6];  // event sets, yields, zero/other delays, fast sets, fast waits
++// Single-object waits by object: auto-reset event, manual-reset event, semaphore, mutant,
++// thread, timer, other; event sets: auto-reset, manual-reset.
++std::atomic<uint64_t> waits_by_object[7];
++std::atomic<uint64_t> sets_by_kind[2];
++std::atomic<int64_t> next_ms{0};
++void Flush() {
++  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                          std::chrono::steady_clock::now().time_since_epoch())
++                          .count();
++  int64_t next = next_ms.load(std::memory_order_relaxed);
++  if (now < next || !next_ms.compare_exchange_strong(next, now + 1000)) {
++    return;
++  }
++  if (!next) {
++    return;  // first call: start the interval
++  }
++  uint64_t w[3][3];
++  for (int i = 0; i < 3; ++i) {
++    for (int j = 0; j < 3; ++j) {
++      w[i][j] = waits[i][j].exchange(0, std::memory_order_relaxed);
++    }
++  }
++  uint64_t c[6];
++  for (int i = 0; i < 6; ++i) {
++    c[i] = calls[i].exchange(0, std::memory_order_relaxed);
++  }
++  uint64_t o[7], k[2];
++  for (int i = 0; i < 7; ++i) {
++    o[i] = waits_by_object[i].exchange(0, std::memory_order_relaxed);
++  }
++  for (int i = 0; i < 2; ++i) {
++    k[i] = sets_by_kind[i].exchange(0, std::memory_order_relaxed);
++  }
++  REXSYS_INFO("Kernel calls/s by object: waits on auto-reset events {}, manual-reset events {}, "
++              "semaphores {}, mutants {}, threads {}, timers {}, other {} | sets of auto-reset "
++              "events {}, manual-reset {}",
++              o[0], o[1], o[2], o[3], o[4], o[5], o[6], k[0], k[1]);
++  REXSYS_INFO("Kernel calls/s: waits zero-timeout {} (timed out {}), finite {} (timed out {}), "
++              "infinite {} | event sets {} | yields {} | delays zero {}, other {} | without host "
++              "call: sets {}, waits {}",
++              w[0][0] + w[0][1] + w[0][2], w[0][1], w[1][0] + w[1][1] + w[1][2], w[1][1],
++              w[2][0] + w[2][1] + w[2][2], c[0], c[1], c[2], c[3], c[4], c[5]);
++}
++}  // namespace ao2dc_kstats
++
++void Ao2dcCountWait(const uint64_t* opt_timeout, rex::thread::WaitResult result) {
++  if (!REXCVAR_GET(ao2dc_kernel_call_stats)) {
++    return;
++  }
++  const int timeout_class = !opt_timeout ? 2 : (*opt_timeout == 0 ? 0 : 1);
++  const int result_class = result == rex::thread::WaitResult::kSuccess   ? 0
++                           : result == rex::thread::WaitResult::kTimeout ? 1
++                                                                         : 2;
++  ao2dc_kstats::waits[timeout_class][result_class].fetch_add(1, std::memory_order_relaxed);
++  ao2dc_kstats::Flush();
++}
++
++void Ao2dcCountObjectWait(XObject* object) {
++  if (!REXCVAR_GET(ao2dc_kernel_call_stats)) {
++    return;
++  }
++  int i = 6;
++  switch (object->type()) {
++    case XObject::Type::Event:
++      {
++        uint32_t type = 1;
++        static_cast<XEvent*>(object)->Query(&type, nullptr);
++        i = type == 0 ? 1 : 0;
++      }
++      break;
++    case XObject::Type::Semaphore:
++      i = 2;
++      break;
++    case XObject::Type::Mutant:
++      i = 3;
++      break;
++    case XObject::Type::Thread:
++      i = 4;
++      break;
++    case XObject::Type::Timer:
++      i = 5;
++      break;
++    default:
++      break;
++  }
++  ao2dc_kstats::waits_by_object[i].fetch_add(1, std::memory_order_relaxed);
++}
++
++void Ao2dcCountEventSet(bool manual_reset) {
++  if (!REXCVAR_GET(ao2dc_kernel_call_stats)) {
++    return;
++  }
++  ao2dc_kstats::sets_by_kind[manual_reset ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
++}
++
++// 0 = event set, 1 = yield, 2 = zero delay, 3 = other delay, 4 = set without host call,
++// 5 = wait without host wait.
++void Ao2dcCountKernelCall(int what) {
++  if (!REXCVAR_GET(ao2dc_kernel_call_stats) || what < 0 || what > 5) {
++    return;
++  }
++  ao2dc_kstats::calls[what].fetch_add(1, std::memory_order_relaxed);
++  ao2dc_kstats::Flush();
++}
++
+ namespace {
+ // Local change (AO2DC): whether a stashed object can stand for a dispatch header of this type.
+ bool IsNativeTypeMatch(XObject::Type type, int32_t as_type) {
+@@ -224,6 +343,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
+     // Object doesn't support waiting.
+     return X_STATUS_SUCCESS;
+   }
++  Ao2dcCountObjectWait(this);
+ 
+   auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
+                                       TimeoutTicksToMs(*opt_timeout)))
+@@ -232,6 +352,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
+   XThread::CheckTitleTermination();
+   auto result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
+   XThread::CheckTitleTermination();
++  Ao2dcCountWait(opt_timeout, result);
+   switch (result) {
+     case rex::thread::WaitResult::kSuccess:
+       WaitCallback();
+@@ -259,6 +380,7 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
+   auto result =
+       rex::thread::SignalAndWait(signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
+                                  alertable ? true : false, timeout_ms);
++  Ao2dcCountWait(opt_timeout, result);
+   switch (result) {
+     case rex::thread::WaitResult::kSuccess:
+       wait_object->WaitCallback();
+@@ -294,6 +416,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
+     auto result =
+         rex::thread::WaitAny(std::move(wait_handles), alertable ? true : false, timeout_ms);
+     XThread::CheckTitleTermination();
++    Ao2dcCountWait(opt_timeout, result.first);
+     switch (result.first) {
+       case rex::thread::WaitResult::kSuccess:
+         objects[result.second]->WaitCallback();
+@@ -315,6 +438,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
+     auto result =
+         rex::thread::WaitAll(std::move(wait_handles), alertable ? true : false, timeout_ms);
+     XThread::CheckTitleTermination();
++    Ao2dcCountWait(opt_timeout, result);
+     switch (result) {
+       case rex::thread::WaitResult::kSuccess:
+         for (uint32_t i = 0; i < count; i++) {
